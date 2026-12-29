@@ -1,4 +1,4 @@
-const cacheName = "evergreen-" + self.registration.scope + "-v1";
+const cacheName = "evergreen-" + self.registration.scope + "-v2";
 const assets = [
   "./",
   "./index.html",

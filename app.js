@@ -92,7 +92,8 @@ let month = today,
   sample = null,
   light = false,
   draft,
-  blocked = false;
+  blocked = false,
+  lastRead = null;
 function validate(obj) {
   if (
     obj?.version !== 1 ||
@@ -117,15 +118,19 @@ function validate(obj) {
           Number.isSafeInteger(r.amount) &&
           (r.g === 2 || r.amount >= 0) &&
           Math.abs(r.amount) <= 99999999999 &&
-          typeof r.repeat === "boolean",
+          typeof r.repeat === "boolean" &&
+          (r.series === undefined ||
+            (typeof r.series === "string" && r.series.length > 0 && r.series.length <= 100)) &&
+          (r.stop === undefined || (r.stop === true && r.series && r.repeat && r.g < 2)),
       )
     )
       throw Error();
   }
+  if (obj.source) return validate({ version: 1, months: obj.source });
   return obj.months;
 }
 try {
-  const raw = localStorage.getItem(storageKey);
+  const raw = lastRead = localStorage.getItem(storageKey);
   if (raw) real = validate(JSON.parse(raw));
   light = localStorage.getItem("theme") === "light";
 } catch {
@@ -133,7 +138,106 @@ try {
   $("#warning").textContent =
     "Cannot read saved data. Saving is paused to protect existing records. Check browser storage or restore a backup.";
 }
-const data = () => sample || real;
+const source = () => sample || real;
+const recurring = (r) => r.g < 2 && r.repeat === true;
+
+// Legacy copies have no ID. Match each recurring name once per occurrence,
+// keeping duplicate categories independent. Never modify the stored arrays.
+function timeline(records = source()) {
+  const events = {}, active = new Map();
+  for (const m of Object.keys(records).sort()) {
+    const available = new Map(active);
+    events[m] = [];
+    for (const [i, row] of records[m].entries()) {
+      if (!recurring(row)) {
+        events[m].push(row);
+        continue;
+      }
+      let id = row.series;
+      if (!id) {
+        id = [...available].find(([, r]) =>
+          r.g === row.g && r.name === row.name)?.[0] || m + ":" + i;
+      }
+      available.delete(id);
+      const previous = active.get(id);
+      if (row.stop) active.delete(id);
+      else {
+        active.set(id, { ...row, series: id });
+        if (previous && previous.name === row.name &&
+            previous.amount === row.amount) continue;
+      }
+      events[m].push({ ...row, series: id });
+    }
+  }
+  return events;
+}
+
+// Expand only for display and export. A saved month contains only its own
+// rows, changes to recurring amounts and explicit ends of series.
+function data() {
+  const events = timeline(), result = {}, active = new Map();
+  const keys = Object.keys(events);
+  const end = [today, month, ...keys].sort().pop();
+  for (let i = 0; i < keys.length; i++) {
+    let m = keys[i];
+    const local = [];
+    for (const row of events[m]) {
+      if (!recurring(row)) local.push(row);
+      else if (row.stop) active.delete(row.series);
+      else active.set(row.series, row);
+    }
+    result[m] = [...local, ...active.values()];
+    const until = keys[i + 1];
+    while (active.size && m < end) {
+      m = shift(m, 1);
+      if (m === until) break;
+      result[m] = [...active.values()];
+    }
+  }
+  return result;
+}
+
+function withEdits(rows) {
+  const events = timeline();
+  const before = data()[month] || [];
+  const current = new Set(rows.filter(recurring).map((r) => r.series));
+  const ended = new Set(before.filter((r) => recurring(r) && !current.has(r.series))
+    .map((r) => r.series));
+  const updates = (events[month] || []).filter((r) => r.stop);
+  for (const row of before) {
+    if (ended.has(row.series)) updates.push({ ...row, stop: true });
+  }
+  // A later scheduled amount change must not restart a deleted series.
+  for (const m of Object.keys(events)) {
+    if (m > month && ended.size)
+      events[m] = events[m].filter((r) => !ended.has(r.series));
+  }
+  for (const row of rows) {
+    if (!recurring(row)) updates.push(row);
+    else {
+      const series = row.series || crypto.randomUUID();
+      const old = before.find((r) => r.series === series);
+      if (old && old.name === row.name && old.amount === row.amount &&
+          !events[month]?.some((r) => r.series === series)) continue;
+      updates.push({ ...row, series });
+    }
+  }
+  return { ...events, [month]: updates };
+}
+
+function refresh() {
+  if (sample || blocked) return;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (raw !== lastRead && raw !== null) {
+      real = validate(JSON.parse(raw));
+      lastRead = raw;
+    }
+  } catch {
+    blocked = true;
+    $("#warning").textContent = "Cannot read saved data. Saving is paused.";
+  }
+}
 function commit(next, restore = false) {
   if (sample) {
     sample = next;
@@ -141,10 +245,13 @@ function commit(next, restore = false) {
   }
   if (blocked && !restore) return false;
   try {
-    localStorage.setItem(
-      storageKey,
-      JSON.stringify({ version: 1, months: next }),
-    );
+    if (!restore && localStorage.getItem(storageKey) !== lastRead) {
+      alert("Saved data changed in another window. Reopen this month before saving.");
+      return false;
+    }
+    const raw = JSON.stringify({ version: 1, months: next });
+    localStorage.setItem(storageKey, raw);
+    lastRead = raw;
     real = next;
     blocked = false;
     $("#warning").textContent = "";
@@ -205,18 +312,18 @@ function example() {
   return result;
 }
 const range = () => Array.from({ length: 12 }, (_, i) => shift(month, i - 11));
-const months = () => Object.keys(data()).sort().reverse();
-const running = () =>
-  months()
+const months = (view = data()) => Object.keys(view).sort().reverse();
+const running = (view = data()) =>
+  months(view)
     .filter((m) => m <= month)
-    .reduce((n, m) => n + totals(data()[m]).values[2], 0);
-function changes() {
+    .reduce((n, m) => n + totals(view[m]).values[2], 0);
+function changes(view = data()) {
   const prev = shift(month, -1);
-  if (!data()[month] || !data()[prev])
+  if (!view[month] || !view[prev])
     return "Save two consecutive months to see what changed.";
-  return totals(data()[month])
+  return totals(view[month])
     .values.map((v, i) => {
-      const diff = v - totals(data()[prev]).values[i];
+      const diff = v - totals(view[prev]).values[i];
       return (
         ["Income", "Spending", "Savings"][i] +
         (diff
@@ -230,13 +337,13 @@ function changes() {
     })
     .join(" ");
 }
-function chart(worth = false) {
+function chart(worth = false, view = data()) {
   const points = range().map((m) =>
-    !data()[m]
+    !view[m]
       ? []
       : worth
-        ? [totals(data()[m]).worth]
-        : totals(data()[m]).values,
+        ? [totals(view[m]).worth]
+        : totals(view[m]).values,
   );
   const nums = points.flat().filter((v) => v != null);
   const hi = Math.max(0, ...nums),
@@ -306,33 +413,38 @@ function donut(rows, total) {
 const btn = (action, content, cls = "") =>
   `<button type="button" data-action="${action}" class="${cls}">${content}</button>`;
 function dashboard() {
-  const rows = data()[month],
+  const view = data();
+  const rows = view[month],
     t = totals(rows),
-    empty = !months().length;
+    empty = !months(view).length;
   const balance =
-    t.worth !== null || range().some((m) => totals(data()[m]).worth !== null);
-  return `<section class="hero"><div>${rows ? `<div class="eyebrow">Left after spending and saving</div><h2>${money(t.left)}</h2><p>Savings rate <strong>${t.rate}</strong> &nbsp; · &nbsp; Net savings to date <strong>${money(running())}</strong></p>` : `<h2>${empty ? "Start your first month" : "Start " + label(month)}</h2><p>${empty ? "Add your income, expenses, and savings to get started." : "Bring forward recurring items and add this month’s amounts."}</p>`}<div class="actions">${btn("edit", icon(rows ? "calendar" : "plus") + (rows ? "Edit month" : "Add month"), "primary")}${empty ? btn("sample", icon("example") + "Load sample data") : btn("ask", icon("spark") + "Ask ChatGPT")}</div></div></section>
+    t.worth !== null || range().some((m) => totals(view[m]).worth !== null);
+  return `<section class="hero"><div>${rows ? `<div class="eyebrow">Left after spending and saving</div><h2>${money(t.left)}</h2><p>Savings rate <strong>${t.rate}</strong> &nbsp; · &nbsp; Net savings to date <strong>${money(running(view))}</strong></p>` : `<h2>${empty ? "Start your first month" : "Start " + label(month)}</h2><p>${empty ? "Add your income, expenses, and savings to get started." : "Add this month’s amounts."}</p>`}<div class="actions">${btn("edit", icon(rows ? "calendar" : "plus") + (rows ? "Edit month" : "Add month"), "primary")}${empty ? btn("sample", icon("example") + "Load sample data") : btn("ask", icon("spark") + "Ask ChatGPT")}</div></div></section>
  <div class="metrics">${titles.map((s, i) => `<section class="metric c${i}"><div class="tile">${icon(symbols[i])}</div><div><span>${s}</span><strong>${money(t.values[i])}</strong></div></section>`).join("")}</div>
  <div class="panels"><section><h2>Spending by category</h2>${donut(rows || [], t.values[1])}</section>
- <section><h2>12-month trend</h2><div class="legend">${titles.map((s, i) => `<span><b class="c${i}"></b>${s}</span>`).join("")}</div>${chart()}</section></div>
- <section><h2>Compared with last month</h2><p>${changes()}</p>${empty ? btn("ask", icon("spark") + "Ask ChatGPT") : ""}</section>
- <section><h2>Net worth${t.worth != null ? " · " + money(t.worth) : ""}</h2>${balance ? chart(true) : "<p>Optionally track your accounts and debts to see net worth over time.</p>"}${btn("balances", "Manage balances")}</section>`;
+ <section><h2>12-month trend</h2><div class="legend">${titles.map((s, i) => `<span><b class="c${i}"></b>${s}</span>`).join("")}</div>${chart(false, view)}</section></div>
+ <section><h2>Compared with last month</h2><p>${changes(view)}</p>${empty ? btn("ask", icon("spark") + "Ask ChatGPT") : ""}</section>
+ <section><h2>Net worth${t.worth != null ? " · " + money(t.worth) : ""}</h2>${balance ? chart(true, view) : "<p>Optionally track your accounts and debts to see net worth over time.</p>"}${btn("balances", "Manage balances")}</section>`;
 }
 function entryRow(g, r = {}) {
-  return `<div class="entry"><label>${["Source", "Category", "Savings goal", "Account", "Debt"][g]}<input class="name" maxlength="80" placeholder="Name" value="${esc(r.name || "")}"></label><label>Amount ($)<input class="amount" inputmode="decimal" placeholder="0.00" value="${r.amount == null ? "" : Math.abs(r.amount) / 100}" pattern="[0-9]{1,9}([.][0-9]{1,2})?" title="Use dollars and up to two decimal places"></label>${g < 3 ? `<label class="check"><input type="checkbox" class="repeat" ${r.repeat ? "checked" : ""}>Repeat</label>` : ""}<button type="button" data-action="remove" aria-label="Remove row">${icon("close")}</button>${g === 2 ? `<label class="check withdrawal"><input type="checkbox" class="withdraw" ${r.amount < 0 ? "checked" : ""}>Withdrawal from savings</label>` : ""}</div>`;
+  return `<div class="entry" data-series="${esc(r.series || "")}"><label>${["Source", "Category", "Savings goal", "Account", "Debt"][g]}<input class="name" maxlength="80" placeholder="Name" value="${esc(r.name || "")}"></label><label>Amount ($)<input class="amount" inputmode="decimal" placeholder="0.00" value="${r.amount == null ? "" : Math.abs(r.amount) / 100}" pattern="[0-9]{1,9}([.][0-9]{1,2})?" title="Use dollars and up to two decimal places"></label>${g < 3 ? `<label class="check"><input type="checkbox" class="repeat" ${r.repeat ? "checked" : ""}>Repeat</label>` : ""}<button type="button" data-action="remove" aria-label="Remove row">${icon("close")}</button>${g === 2 ? `<label class="check withdrawal"><input type="checkbox" class="withdraw" ${r.amount < 0 ? "checked" : ""}>Withdrawal from savings</label>` : ""}</div>`;
 }
 function editor() {
-  const prev = data()[shift(month, -1)],
-    saved = data()[month];
-  const rows = saved || prev?.filter((r) => r.repeat && r.g < 3) || [];
-  return `<form><p>${!saved && rows.length ? "Recurring items copied from last month. " : ""}Check Repeat to carry an item into the next month. Leave unused amounts blank.</p>
+  const view = data();
+  const prev = view[shift(month, -1)],
+    saved = view[month];
+  const savings = !source()[month] && source()[shift(month, -1)]
+    ? prev.filter((r) => r.repeat && r.g === 2)
+    : [];
+  const rows = [...(saved || []), ...savings];
+  return `<form><p>${savings.length ? "Savings copied from last month. " : ""}Check Repeat to carry an item into the next month. Leave unused amounts blank.</p>
  ${groups
    .map((s, g) => {
      let list = rows.filter((r) => r.g === g);
      if (g === 1) {
        const prior =
-         !saved && prev ? prev.filter((r) => r.g === 1).map((r) => r.name) : [];
-       list = [...new Set([...prior, ...categories])]
+         !source()[month] && prev ? prev.filter((r) => r.g === 1).map((r) => r.name) : [];
+       list = [...new Set([...prior, ...categories, ...list.map((r) => r.name)])]
          .map((name) => list.find((r) => r.name === name) || { name })
          .concat(
            list.filter(
@@ -370,6 +482,8 @@ function save(e) {
       return;
     }
     rows.push({
+      ...(el.dataset.series && el.querySelector(".repeat:checked")
+        ? { series: el.dataset.series } : {}),
       g: Number(el.closest("section").id.slice(-1)),
       name: name.value.trim(),
       amount:
@@ -378,20 +492,21 @@ function save(e) {
       repeat: !!el.querySelector(".repeat:checked"),
     });
   }
-  if (!rows.length) {
+  if (!rows.length && !data()[month]?.length) {
     alert("Enter at least one amount to save this month.");
     return;
   }
-  if (commit({ ...data(), [month]: rows })) {
+  if (commit(withEdits(rows))) {
     draft = false;
     go(0);
   }
 }
 function historyPage() {
+  const view = data();
   return (
-    months()
+    months(view)
       .map((m) => {
-        const t = totals(data()[m]);
+        const t = totals(view[m]);
         return `<section><div class="row"><h2>${label(m)}</h2>${btn(m, "View month " + icon("right"))}</div><div class="history">${[...titles, "Leftover", "Net worth"].map((s, i) => `<div>${s}<strong>${[...t.values, t.left, t.worth][i] == null ? "—" : money([...t.values, t.left, t.worth][i])}</strong></div>`).join("")}</div></section>`;
       })
       .join("") ||
@@ -455,6 +570,7 @@ function leave() {
 function go(t, m = month) {
   if (!validMonth(m) || !leave()) return false;
   draft = false;
+  refresh();
   tab = t;
   month = m;
   render();
@@ -462,7 +578,8 @@ function go(t, m = month) {
   return true;
 }
 function summary() {
-  const rows = data()[month] || [],
+  const view = data();
+  const rows = view[month] || [],
     t = totals(rows);
   return [
     sample ? "EXAMPLE DATA" : "My monthly summary",
@@ -470,15 +587,15 @@ function summary() {
     ...titles.map((s, i) => s + " " + money(t.values[i])),
     "Leftover " + money(t.left),
     "Savings rate " + t.rate,
-    "Net savings through this month " + money(running()),
+    "Net savings through this month " + money(running(view)),
     ...categoriesFor(rows).map(([s, v]) => s + " " + money(v)),
-    changes(),
+    changes(view),
     "Recent months (income / spending / saved)",
     ...range()
       .slice(-6)
-      .filter((m) => data()[m])
+      .filter((m) => view[m])
       .map(
-        (m) => label(m) + " " + totals(data()[m]).values.map(money).join(" / "),
+        (m) => label(m) + " " + totals(view[m]).values.map(money).join(" / "),
       ),
     "What stands out in my spending, and what is one practical way I could save more next month?",
   ].join("\n");
@@ -495,6 +612,7 @@ async function ask() {
   if (!copied) $("textarea").select();
 }
 function download(type) {
+  const view = data();
   const cell = (s) =>
     '"' +
     (/^[\s]*[=+@-]/.test(s) ? "'" : "") +
@@ -503,14 +621,14 @@ function download(type) {
   const content =
     type === "json"
       ? JSON.stringify(
-          { version: 1, example: !!sample, months: data() },
+          { version: 1, example: !!sample, months: view, source: source() },
           null,
           2,
         )
       : [
           "Month,Group,Name,Amount USD,Recurring",
-          ...months().flatMap((m) =>
-            data()[m].map((r) =>
+          ...months(view).flatMap((m) =>
+            view[m].map((r) =>
               [
                 m,
                 groups[r.g],
